@@ -647,6 +647,7 @@ swiftc -O -target "$TARGET" -sdk "$SDK" "${SDK_COMPAT_FLAGS[@]}" "${BUILD_VARIAN
     Sources/Vorssaint/Services/Metrics/TemperatureSensorSelector.swift \
     Sources/Vorssaint/Services/FanControl/FanControlHardware.swift \
     Sources/Vorssaint/Services/BatteryCharge/BatteryChargeLimitSupport.swift \
+    Sources/Vorssaint/Services/BatteryCharge/BatteryChargeLimitHardware.swift \
     Sources/FanControlHelper/main.swift \
     -o "build/$FAN_HELPER_ID"
 if [[ "$HOST_ARCH" == "$(uname -m)" ]] || [[ "$(uname -m)" == "arm64" && "$HOST_ARCH" == "x86_64" ]]; then

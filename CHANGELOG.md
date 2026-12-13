@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [3.4.7] - 2026-12-13
+
+### Fixed
+- Fan Control resume after sleep/wake: enable "Resume after restart or sleep" by default, fix stale XPC timeouts from cutting off `startCooling` or invalidating a newer connection on wake, add post-wake SMC settle delay + automatic retry backoff (`3s`/`6s`/`12s`), recover after DarkWake via `screensDidWakeNotification`, prevent App Nap from throttling the 1s heartbeat timer, and allow the helper to continue applying after marker recovery or fall back to `startCooling` when SMC resets fan mode during sleep.
+
 ## [3.4.6] - 2026-11-11
 
 ### Fixed

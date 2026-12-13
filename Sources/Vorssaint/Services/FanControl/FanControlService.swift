@@ -31,6 +31,15 @@ final class FanControlService: ObservableObject {
     private var tickCount = 0
     private var registrationAttemptedVersion: String?
     private var observingWorkspace = false
+    private var activeRequestTimeout: DispatchWorkItem?
+    private var coolingActivity: NSObjectProtocol?
+    private var pendingWakeResume = false
+    private var resumeRetryWorkItem: DispatchWorkItem?
+    private var lastResumeInitiatedUptime: TimeInterval = 0
+
+    private static let resumeRetryDelays: [TimeInterval] = [3, 6, 12]
+    private static let wakeSettlingWindow: TimeInterval = 25
+    private static let wakeSettleDelay: TimeInterval = 1.5
 
     private static var appService: SMAppService {
         SMAppService.daemon(plistName: FanControlIdentifiers.plistName)
@@ -48,6 +57,9 @@ final class FanControlService: ObservableObject {
 
     deinit {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        activeRequestTimeout?.cancel()
+        resumeRetryWorkItem?.cancel()
+        releaseCoolingActivity()
         connection?.invalidate()
         timer?.invalidate()
     }
@@ -73,6 +85,7 @@ final class FanControlService: ObservableObject {
 
     func panelDidAppear() {
         panelIsVisible = true
+        pendingWakeResume = false
         startObservingSystemState()
         refresh()
         startTimerIfNeeded()
@@ -133,6 +146,36 @@ final class FanControlService: ObservableObject {
     }
 
     func applyConfiguration(_ configuration: FanControlConfiguration) {
+        if pendingWakeResume {
+            pendingWakeResume = false
+            // Tear down any pre-sleep XPC connection so the helper completes
+            // clean recovery and give the SMC a brief moment to settle after wake.
+            connection?.invalidate()
+            connection = nil
+            lastResumeInitiatedUptime = ProcessInfo.processInfo.systemUptime
+            performApplyConfiguration(configuration,
+                                      settleDelay: Self.wakeSettleDelay,
+                                      allowRetry: true,
+                                      retryAttempt: 0)
+            return
+        }
+        let isLaunchResume = snapshot.fans.isEmpty
+            && !panelIsVisible
+            && Self.resumableConfiguration == configuration
+        if isLaunchResume {
+            lastResumeInitiatedUptime = ProcessInfo.processInfo.systemUptime
+        }
+        performApplyConfiguration(configuration,
+                                  settleDelay: 0,
+                                  allowRetry: isLaunchResume,
+                                  retryAttempt: 0)
+    }
+
+    private func performApplyConfiguration(_ configuration: FanControlConfiguration,
+                                           settleDelay: TimeInterval,
+                                           allowRetry: Bool,
+                                           retryAttempt: Int) {
+        cancelResumeRetry()
         guard FanControlPolicy.validConfiguration(configuration) else {
             error = .controlFailed
             return
@@ -152,26 +195,95 @@ final class FanControlService: ObservableObject {
         let generation = beginRequest()
         UserDefaults.standard.set(true, forKey: DefaultsKey.fanControlRecoveryNeeded)
         isWorking = true
-        send({ proxy, reply in
-            proxy.applyConfiguration(encodedConfiguration, withReply: reply)
-        }) { response in
-            guard self.finishRequest(generation) else { return }
-            self.isWorking = false
-            guard let response else {
-                self.error = .helperUnavailable
-                self.restoreAutomatic()
+
+        let dispatchApply = { [weak self] in
+            guard let self, self.requestGeneration == generation else { return }
+            if allowRetry, Self.resumableConfiguration != configuration {
+                _ = self.finishRequest(generation)
+                self.isWorking = false
+                UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
+                self.stopIdleWorkIfPossible()
                 return
             }
-            self.apply(response)
-            if response.succeeded, response.snapshot.isCooling {
-                self.rememberForResume(configuration)
-                self.startTimerIfNeeded()
-            } else {
-                self.restoreAutomatic(supersedingCurrentRequest: false,
-                                      preserving: response.error ?? .controlFailed,
-                                      retrySnapshot: retrySnapshot)
+            self.send(timeout: 20, { proxy, reply in
+                proxy.applyConfiguration(encodedConfiguration, withReply: reply)
+            }) { response in
+                guard self.finishRequest(generation) else { return }
+                self.isWorking = false
+                guard let response else {
+                    self.error = .helperUnavailable
+                    self.restoreAutomatic()
+                    if allowRetry {
+                        self.scheduleResumeRetry(configuration, attempt: retryAttempt)
+                    }
+                    return
+                }
+                self.apply(response)
+                if response.succeeded, response.snapshot.isCooling {
+                    self.cancelResumeRetry()
+                    self.rememberForResume(configuration)
+                    self.startTimerIfNeeded()
+                } else {
+                    let failure = response.error ?? .controlFailed
+                    self.restoreAutomatic(supersedingCurrentRequest: false,
+                                          preserving: failure,
+                                          retrySnapshot: retrySnapshot)
+                    if allowRetry, self.isTransientResumeError(failure) {
+                        self.scheduleResumeRetry(configuration, attempt: retryAttempt)
+                    }
+                }
             }
         }
+
+        if settleDelay > 0 {
+            let work = DispatchWorkItem(block: dispatchApply)
+            resumeRetryWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: work)
+        } else {
+            dispatchApply()
+        }
+    }
+
+    private func isTransientResumeError(_ error: FanControlErrorCode) -> Bool {
+        switch error {
+        case .helperUnavailable, .controlFailed, .alreadyControlled:
+            return true
+        case .noFans, .unsupportedHardware, .authorizationRequired:
+            return false
+        }
+    }
+
+    private func scheduleResumeRetry(_ configuration: FanControlConfiguration, attempt: Int) {
+        guard attempt < Self.resumeRetryDelays.count,
+              Self.resumableConfiguration == configuration else { return }
+        cancelResumeRetry()
+        let delay = Self.resumeRetryDelays[attempt]
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.resumeRetryWorkItem = nil
+            guard !self.snapshot.isCooling,
+                  Self.resumableConfiguration == configuration else { return }
+            if self.isWorking || self.requestInFlight {
+                self.scheduleResumeRetry(configuration, attempt: attempt + 1)
+                return
+            }
+            self.refreshAccessState()
+            guard self.accessState == .enabled, !Self.helperAwaitsRegistration else { return }
+            self.connection?.invalidate()
+            self.connection = nil
+            self.lastResumeInitiatedUptime = ProcessInfo.processInfo.systemUptime
+            self.performApplyConfiguration(configuration,
+                                           settleDelay: 0,
+                                           allowRetry: true,
+                                           retryAttempt: attempt + 1)
+        }
+        resumeRetryWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelResumeRetry() {
+        resumeRetryWorkItem?.cancel()
+        resumeRetryWorkItem = nil
     }
 
     func restoreAutomatic() {
@@ -188,12 +300,13 @@ final class FanControlService: ObservableObject {
                                   preserving failure: FanControlErrorCode? = nil,
                                   retrySnapshot: FanControlSnapshot? = nil) {
         guard supersedingCurrentRequest || !isWorking else { return }
+        cancelResumeRetry()
         refreshAccessState()
         guard accessState == .enabled else { return }
         let generation = beginRequest()
         isWorking = true
         startTimerIfNeeded()
-        send { proxy, reply in proxy.restoreAutomatic(withReply: reply) } completion: { response in
+        send(timeout: 20, { proxy, reply in proxy.restoreAutomatic(withReply: reply) }) { response in
             guard self.finishRequest(generation) else { return }
             self.isWorking = false
             guard let response else {
@@ -402,23 +515,25 @@ final class FanControlService: ObservableObject {
         }
     }
 
-    private func send(_ operation: @escaping (FanControlXPCProtocol, @escaping (Data) -> Void) -> Void,
+    private func send(timeout: TimeInterval = 5,
+                      _ operation: @escaping (FanControlXPCProtocol, @escaping (Data) -> Void) -> Void,
                       completion: @escaping (FanControlResponse?) -> Void) {
         var finished = false
-        let finish: (FanControlResponse?) -> Void = { response in
+        var timeoutItem: DispatchWorkItem?
+        let finish: (FanControlResponse?) -> Void = { [weak self] response in
             DispatchQueue.main.async {
                 guard !finished else { return }
                 finished = true
+                if let item = timeoutItem {
+                    item.cancel()
+                    if self?.activeRequestTimeout === item {
+                        self?.activeRequestTimeout = nil
+                    }
+                }
                 completion(response)
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-            guard !finished else { return }
-            self?.connection?.invalidate()
-            self?.connection = nil
-            finish(nil)
-        }
-        guard let proxy = proxy(errorHandler: { [weak self] failedConnection in
+        guard let (proxy, usedConnection) = proxy(errorHandler: { [weak self] failedConnection in
             DispatchQueue.main.async {
                 if self?.connection === failedConnection {
                     failedConnection.invalidate()
@@ -430,12 +545,24 @@ final class FanControlService: ObservableObject {
             finish(nil)
             return
         }
+        let item = DispatchWorkItem { [weak self] in
+            guard !finished else { return }
+            if self?.connection === usedConnection {
+                usedConnection.invalidate()
+                self?.connection = nil
+            }
+            finish(nil)
+        }
+        timeoutItem = item
+        activeRequestTimeout?.cancel()
+        activeRequestTimeout = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: item)
         operation(proxy) { data in
             finish(FanControlIPC.decode(data))
         }
     }
 
-    private func proxy(errorHandler: @escaping (NSXPCConnection) -> Void) -> FanControlXPCProtocol? {
+    private func proxy(errorHandler: @escaping (NSXPCConnection) -> Void) -> (FanControlXPCProtocol, NSXPCConnection)? {
         if connection == nil {
             let connection = NSXPCConnection(machServiceName: FanControlIdentifiers.helperID,
                                              options: .privileged)
@@ -457,15 +584,16 @@ final class FanControlService: ObservableObject {
             connection.activate()
             self.connection = connection
         }
-        guard let connection else { return nil }
-        return connection.remoteObjectProxyWithErrorHandler { _ in errorHandler(connection) }
-            as? FanControlXPCProtocol
+        guard let connection,
+              let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in errorHandler(connection) })
+                  as? FanControlXPCProtocol else { return nil }
+        return (proxy, connection)
     }
 
     private func heartbeat() {
         guard snapshot.isCooling, !requestInFlight, !isWorking else { return }
         let generation = beginRequest()
-        send { proxy, reply in proxy.heartbeat(withReply: reply) } completion: { response in
+        send(timeout: 5, { proxy, reply in proxy.heartbeat(withReply: reply) }) { response in
             guard self.finishRequest(generation) else { return }
             guard let response else {
                 self.error = .helperUnavailable
@@ -475,6 +603,14 @@ final class FanControlService: ObservableObject {
             if response.succeeded, !response.snapshot.isCooling {
                 UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
                 self.stopIdleWorkIfPossible()
+                // If macOS/SMC reclaimed automatic mode shortly after wake
+                // (never for thermal pressure), retry resuming automatically.
+                let sinceResume = ProcessInfo.processInfo.systemUptime - self.lastResumeInitiatedUptime
+                if sinceResume >= 0, sinceResume < Self.wakeSettlingWindow,
+                   response.snapshot.stopReason != .thermalPressure,
+                   let configuration = Self.resumableConfiguration {
+                    self.scheduleResumeRetry(configuration, attempt: 0)
+                }
             }
         }
     }
@@ -482,9 +618,34 @@ final class FanControlService: ObservableObject {
     private func apply(_ response: FanControlResponse) {
         snapshot = response.snapshot
         error = response.error
+        updateCoolingActivity()
+    }
+
+    private func updateCoolingActivity() {
+        if snapshot.isCooling {
+            if coolingActivity == nil {
+                // Keep the 1s heartbeat timer from being throttled by App Nap
+                // while still allowing the Mac to enter normal idle sleep.
+                coolingActivity = ProcessInfo.processInfo.beginActivity(
+                    options: .userInitiatedAllowingIdleSystemSleep,
+                    reason: "Maintain Fan Control heartbeat"
+                )
+            }
+        } else {
+            releaseCoolingActivity()
+        }
+    }
+
+    private func releaseCoolingActivity() {
+        if let activity = coolingActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            coolingActivity = nil
+        }
     }
 
     private func beginRequest() -> Int {
+        activeRequestTimeout?.cancel()
+        activeRequestTimeout = nil
         requestGeneration += 1
         requestInFlight = true
         return requestGeneration
@@ -640,10 +801,10 @@ final class FanControlService: ObservableObject {
         let generation = beginRequest()
         isWorking = true
         // Return charging to 100% first; the helper serializes both requests.
-        send { proxy, reply in
+        send(timeout: 20, { proxy, reply in
             proxy.setBatteryChargeLimit(BatteryChargeLimitPolicy.maximumLimit) { _ in }
             proxy.restoreAutomatic(withReply: reply)
-        } completion: { response in
+        }) { response in
             guard self.finishRequest(generation) else { return }
             self.isWorking = false
             guard let response, response.succeeded, !response.snapshot.isCooling else { return }
@@ -706,6 +867,8 @@ final class FanControlService: ObservableObject {
                            name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(workspaceDidWake),
                            name: NSWorkspace.didWakeNotification, object: nil)
+        center.addObserver(self, selector: #selector(workspaceScreensDidWake),
+                           name: NSWorkspace.screensDidWakeNotification, object: nil)
         observingWorkspace = true
     }
 
@@ -716,9 +879,29 @@ final class FanControlService: ObservableObject {
     }
 
     @objc private func workspaceWillSleep() {
+        cancelResumeRetry()
+        releaseCoolingActivity()
+        pendingWakeResume = true
         if UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) {
             restoreAutomatic(supersedingCurrentRequest: true)
         }
+    }
+
+    @objc private func workspaceScreensDidWake() {
+        guard !snapshot.isCooling, !isWorking, !requestInFlight,
+              snapshot.stopReason != .thermalPressure,
+              error != .noFans, error != .unsupportedHardware,
+              let configuration = Self.resumableConfiguration else { return }
+        refreshAccessState()
+        guard accessState == .enabled, !Self.helperAwaitsRegistration else { return }
+        pendingWakeResume = false
+        connection?.invalidate()
+        connection = nil
+        lastResumeInitiatedUptime = ProcessInfo.processInfo.systemUptime
+        performApplyConfiguration(configuration,
+                                  settleDelay: 1.0,
+                                  allowRetry: true,
+                                  retryAttempt: 0)
     }
 
     @objc private func workspaceDidWake() {

@@ -236,8 +236,9 @@ private final class FanControlController {
         if ownership.markerExists() {
             isRecovering = true
             startWatchdog()
-            _ = performRestore(reason: .recovery)
-            return .failure(.controlFailed, snapshot: currentSnapshot())
+            guard performRestore(reason: .recovery), ownership.acquire() else {
+                return .failure(.controlFailed, snapshot: currentSnapshot())
+            }
         }
         let control = FanControlHardware()
         hardware = control
@@ -307,7 +308,14 @@ private final class FanControlController {
             return .failure(.controlFailed, snapshot: currentSnapshot())
         }
         do {
-            _ = try hardware.updateCooling(level: level)
+            do {
+                _ = try hardware.updateCooling(level: level)
+            } catch {
+                // On wake, the SMC can reclaim automatic mode before an active
+                // session updates. updateCooling() already restored automatic
+                // mode, so retry through the full startCooling() path.
+                _ = try hardware.startCooling(level: level)
+            }
             activeConfiguration = configuration
             coolingLevel = level
             let uptime = ProcessInfo.processInfo.systemUptime

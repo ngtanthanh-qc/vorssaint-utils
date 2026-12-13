@@ -11,7 +11,7 @@ struct FanControlSection: View {
         FanControlPolicy.defaultCoolingLevel
     @AppStorage(DefaultsKey.fanControlCurves) private var curvesStorage =
         FanControlConfiguration.defaultCurvesStorage
-    @AppStorage(DefaultsKey.fanControlResume) private var resume = false
+    @AppStorage(DefaultsKey.fanControlResume) private var resume = true
     @AppStorage(DefaultsKey.temperatureUnit) private var temperatureUnit =
         TemperatureUnit.celsius.rawValue
     var collapsible = true
